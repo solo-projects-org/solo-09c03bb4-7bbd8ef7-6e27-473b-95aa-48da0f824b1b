@@ -94,3 +94,112 @@ curl -s -i -X POST "$BASE/batches/dry-run" \
     "branch_doc_ids": ["X"],
     "queries": [{"candidates": [{"doc_id": "A", "score": 1}]}]
   }'
+
+# =========================================================================== #
+# 只读回放打包（POST /replay-packages）
+# 入参：1~3 个批号 + 可用档数（1~256）；只读出包，不写任何数据。
+# 前置：批次生效证据必须是 v2 replacement（查过台账且未再换版）。
+# =========================================================================== #
+
+# 6.1 准备两个“已查台账”的批次（建批后各换报一次，生效版号即 v2）
+R1=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 2,
+    "branch_doc_ids": ["A", "B"],
+    "queries": [
+      {"query_id": "q1", "candidates": [
+        {"doc_id": "A", "score": 9},
+        {"doc_id": "C", "score": 9},
+        {"doc_id": "B", "score": 5}]},
+      {"query_id": "q2", "candidates": [
+        {"doc_id": "B", "score": 7},
+        {"doc_id": "C", "score": 7},
+        {"doc_id": "D", "score": 7}]}
+    ]
+  }' | jq -r .batch_id)
+curl -s -X POST "$BASE/batches/$R1/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{"intake_order": ["D", "C", "B", "A"], "source": "台账2026"}' >/dev/null
+
+R2=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 1,
+    "branch_doc_ids": ["X"],
+    "queries": [
+      {"query_id": "q1", "candidates": [
+        {"doc_id": "X", "score": 10},
+        {"doc_id": "Y", "score": 2}]},
+      {"query_id": "q2", "candidates": [
+        {"doc_id": "Y", "score": 2},
+        {"doc_id": "Z", "score": 2}]}
+    ]
+  }' | jq -r .batch_id)
+curl -s -X POST "$BASE/batches/$R2/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{"intake_order": ["X", "Y", "Z"]}' >/dev/null
+echo "replay batches: R1=$R1 R2=$R2"
+
+# 6.2 正常出包：两批共用一张码表（256 档足够，最宽档被压到最窄）
+curl -s -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R1\", \"$R2\"], \"available_tiers\": 256}" | jq .
+
+# 6.3 档数不足（409）：单查询 3 个互不同分的候选 -> 最少 3 档，只给 2 档
+R3=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 1,
+    "branch_doc_ids": ["A"],
+    "queries": [
+      {"query_id": "q1", "candidates": [
+        {"doc_id": "A", "score": 10},
+        {"doc_id": "B", "score": 5},
+        {"doc_id": "C", "score": 1}]}
+    ]
+  }' | jq -r .batch_id)
+curl -s -X POST "$BASE/batches/$R3/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{"intake_order": ["A", "B", "C"]}' >/dev/null
+curl -s -i -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R3\"], \"available_tiers\": 2}"
+# 响应 detail 中给出 minimum_required_tiers=3；改成 3 即可出包
+curl -s -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R3\"], \"available_tiers\": 3}" | jq \
+  '{used_tiers, widest_tier_width, minimum_required_tiers, code_table}'
+
+# 6.4 版号核对退回（409）：尚未换报的批次（v1 original）列出批号、整包退回
+R4=$(curl -s -X POST "$BASE/batches" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "screen_size": 1,
+    "branch_doc_ids": ["A"],
+    "queries": [{"query_id": "q1", "candidates": [
+      {"doc_id": "A", "score": 1},
+      {"doc_id": "B", "score": 1}]}]
+  }' | jq -r .batch_id)
+curl -s -i -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R1\", \"$R4\"], \"available_tiers\": 8}"
+
+# 6.5 已换版退回（409）：R3 再换报一次，生效版号变为 v3 后不可回放
+curl -s -X POST "$BASE/batches/$R3/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{"intake_order": ["C", "B", "A"]}' >/dev/null
+curl -s -i -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R3\"], \"available_tiers\": 8}"
+
+# 6.6 入参校验（422）：批号须 1~3 个且不重复，可用档数须在 1~256
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d '{"batch_ids": [], "available_tiers": 4}'
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R1\", \"$R1\"], \"available_tiers\": 4}"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/replay-packages" \
+  -H "Content-Type: application/json" \
+  -d "{\"batch_ids\": [\"$R1\"], \"available_tiers\": 257}"

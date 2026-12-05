@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .ranking import QuerySpec, RankingError
 
@@ -33,6 +33,20 @@ class ReplacementIn(BaseModel):
     intake_order: list[DocId] = Field(min_length=1)
     source: str | None = None
     note: str | None = None
+
+
+class ReplayPackageIn(BaseModel):
+    """只读回放打包请求：1~3 个批号与可用档数（1~256）。"""
+
+    batch_ids: list[str] = Field(min_length=1, max_length=3)
+    available_tiers: int = Field(ge=1, le=256)
+
+    @field_validator("batch_ids")
+    @classmethod
+    def _reject_duplicate_batch_ids(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("批号不得重复，回放包内每个批次只能出现一次")
+        return value
 
 
 def normalize_batch(payload: BatchIn) -> tuple[list[QuerySpec], frozenset[str], int, list[str]]:

@@ -10,8 +10,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from . import db
-from .models import BatchIn, ReplacementIn, normalize_batch, validate_order
+from .models import (
+    BatchIn,
+    ReplayPackageIn,
+    ReplacementIn,
+    normalize_batch,
+    validate_order,
+)
 from .ranking import RankingError, count_hits, simulate, solve_bounds
+from .replay import (
+    InsufficientTiersError,
+    ReplayBatch,
+    ReplayError,
+    build_replay_package,
+)
 
 DB_PATH = os.environ.get("ARCHIVE_DB_PATH", "/data/archive.db")
 
@@ -273,6 +285,98 @@ def replace_evidence(batch_id: str, payload: ReplacementIn) -> JSONResponse:
                                     per_query, branch_docs),
         },
     )
+
+
+@app.post("/replay-packages")
+def create_replay_package(payload: ReplayPackageIn) -> dict:
+    """只读回放打包：1~3 个已查台账批次共用一张码表，按可用档数分档。
+
+    出包前逐批核对生效证据版号：尚未换报（v1 original）或已换版
+    （生效版号 >= 3，即台账顺序被后续换报覆盖）的批次不能进包，
+    列出问题批号并整包退回（HTTP 409，不写任何数据）。档数不足时
+    同样整包退回，并给出满足首屏一致性的最少所需档数。
+    """
+    # 1. 批号全部存在（404 优先于业务退回）
+    rows = {}
+    missing = []
+    for batch_id in payload.batch_ids:
+        row = db.get_batch_row(_conn, batch_id)
+        if row is None:
+            missing.append(batch_id)
+        else:
+            rows[batch_id] = row
+    if missing:
+        raise HTTPException(
+            status_code=404, detail=f"批次不存在: {', '.join(missing)}"
+        )
+
+    # 2. 版号核对：仅生效证据为 v2 replacement 的批次可以进包
+    blocked: list[dict] = []
+    replay_batches: list[ReplayBatch] = []
+    for batch_id in payload.batch_ids:
+        evidence = db.get_effective_evidence(_conn, batch_id)
+        version = evidence["version"]
+        kind = evidence["kind"]
+        if kind == "original" and version == 1:
+            reason = "尚未换报：生效证据仍为 v1 original，入库顺序未知"
+        elif version >= 3:
+            reason = f"已换版：生效证据为 v{version}，台账换报版本已被覆盖"
+        elif kind == "replacement" and version == 2:
+            reason = None
+        else:
+            reason = f"生效证据状态不可回放：v{version}/{kind}"
+        if reason is not None:
+            blocked.append(
+                {"batch_id": batch_id, "version": version,
+                 "kind": kind, "reason": reason}
+            )
+            continue
+
+        intake_order = (
+            json.loads(evidence["intake_order"])
+            if evidence["intake_order"] is not None
+            else []
+        )
+        replay_batches.append(
+            ReplayBatch(
+                batch_id=batch_id,
+                screen_size=rows[batch_id]["screen_size"],
+                queries=db.load_queries(_conn, batch_id),
+                intake_order=intake_order,
+                evidence_version=version,
+                evidence_kind=kind,
+            )
+        )
+
+    if blocked:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "accepted": False,
+                "reason": "存在尚未换报或已换版的批次，整包退回（未写任何数据）",
+                "blocked_batches": blocked,
+            },
+        )
+
+    # 3. 共用码表 + 档数受限下的分档优化（只读）
+    try:
+        package = build_replay_package(
+            replay_batches, payload.available_tiers
+        )
+    except InsufficientTiersError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "accepted": False,
+                "reason": str(exc),
+                "minimum_required_tiers": exc.required,
+                "available_tiers": exc.available,
+            },
+        )
+    except ReplayError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return package
 
 
 def _effective_result(batch_id: str, branch_docs: frozenset[str]) -> dict:
